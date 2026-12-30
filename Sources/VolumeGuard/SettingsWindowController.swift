@@ -1,6 +1,19 @@
 import AppKit
 import VolumeGuardCore
 
+struct RunningAppChoice {
+    let name: String
+    let bundleID: String
+
+    static func current() -> [RunningAppChoice] {
+        NSWorkspace.shared.runningApplications.compactMap { app in
+            guard app.activationPolicy == .regular, let id = app.bundleIdentifier,
+                  id != Bundle.main.bundleIdentifier else { return nil }
+            return RunningAppChoice(name: app.localizedName ?? id, bundleID: id)
+        }
+    }
+}
+
 private enum SettingsPane {
     case general
     case rules
@@ -44,18 +57,27 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
     private var runningAppsPopup: NSPopUpButton!
     private var addRunningAppButton: NSButton!
     private var rulesStack: NSStackView!
-    private var runningApplications: [NSRunningApplication] = []
+    private let runningApps: () -> [RunningAppChoice]
+    private var runningApplications: [RunningAppChoice] = []
+    private var ruleNotice: NSTextField!
+    private var confirmRemoval: NSButton!
+    private var cancelRemoval: NSButton!
+    private var undoRemoval: NSButton!
+    private var pendingRemoval: UUID?
+    private var lastRemoval: (rule: AppVolumeRule, index: Int)?
 
     init(
         settingsStore: SettingsStore,
         eventStore: ProtectionEventStore,
         launchAtLoginManager: LaunchAtLoginManager,
-        protectionController: ProtectionController
+        protectionController: ProtectionController,
+        runningApps: @escaping () -> [RunningAppChoice] = RunningAppChoice.current
     ) {
         self.settingsStore = settingsStore
         self.eventStore = eventStore
         self.launchAtLoginManager = launchAtLoginManager
         self.protectionController = protectionController
+        self.runningApps = runningApps
         super.init(window: nil)
 
         settingsObserver = NotificationCenter.default.addObserver(
@@ -107,6 +129,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
         settingsWindow.isReleasedWhenClosed = false
         settingsWindow.delegate = self
         settingsWindow.title = title(for: selectedPane)
+        settingsWindow.contentMinSize = Self.settingsContentSize
+        settingsWindow.contentMaxSize = Self.settingsContentSize
         settingsWindow.center()
 
         let toolbar = NSToolbar(identifier: "VolumeGuard.SettingsToolbar")
@@ -213,6 +237,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
             return false
         }
         row.performRemoveForTesting()
+        confirmRemoval.performClick(nil)
         showRules()
         let expectedCount = before - 1
         let displayedCount = rulesStack.arrangedSubviews.compactMap { $0 as? RuleRowView }.count
@@ -431,7 +456,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
         settingsBox.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
         settingsBox.heightAnchor.constraint(equalToConstant: 294).isActive = true
 
-        let privacy = wrappingLabel("只读取和调节系统音量，不录音、不联网。20% 是防止意外高音量的默认值，不代表安全分贝。")
+        let privacy = wrappingLabel("首次安装时默认保护值为 20%，可自行调整，不代表安全分贝。应用不录音、不联网。")
         privacy.textColor = .secondaryLabelColor
         privacy.font = .systemFont(ofSize: 11)
         root.addArrangedSubview(privacy)
@@ -478,7 +503,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
 
         let infoTitle = NSTextField(labelWithString: "按前台 App 切换场景保护值")
         infoTitle.font = .systemFont(ofSize: 15, weight: .semibold)
-        let infoDetail = NSTextField(labelWithString: "这是场景规则，不是后台发声 App 的独立混音器")
+        let infoDetail = NSTextField(labelWithString: "前台 App 决定系统音量保护值，后台 App 共用系统音量")
         infoDetail.textColor = .secondaryLabelColor
         infoDetail.font = .systemFont(ofSize: 12)
         let scopeNote = NSTextField(labelWithString: "优先级：前台场景 → 当前设备 → 设备类型预设 → 默认值")
@@ -524,6 +549,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
         addRow.alignment = .centerY
         addRow.spacing = 8
         runningAppsPopup.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        runningAppsPopup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        runningAppsPopup.cell?.lineBreakMode = .byTruncatingMiddle
+        runningAppsPopup.target = self
+        runningAppsPopup.action = #selector(runningAppSelected)
         let chooseButton = NSButton(title: "选择 App…", target: self, action: #selector(chooseInstalledApp))
         chooseButton.bezelStyle = .rounded
         addRow.addArrangedSubview(runningAppsPopup)
@@ -565,9 +594,23 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
         scrollView.widthAnchor.constraint(equalTo: managementStack.widthAnchor).isActive = true
         root.addArrangedSubview(rulesBox)
         rulesBox.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
-        rulesBox.heightAnchor.constraint(equalToConstant: 220).isActive = true
+        rulesBox.heightAnchor.constraint(equalToConstant: 264).isActive = true
 
-        let footer = wrappingLabel("智能模式仅在真正切换场景时降低音量；严格模式会持续执行上限。两种模式都不会自动调高音量。")
+        ruleNotice = NSTextField(labelWithString: "")
+        ruleNotice.font = .systemFont(ofSize: 12)
+        ruleNotice.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        confirmRemoval = NSButton(title: "确认移除", target: self, action: #selector(commitRemoval))
+        cancelRemoval = NSButton(title: "取消", target: self, action: #selector(cancelPendingRemoval))
+        undoRemoval = NSButton(title: "撤销移除", target: self, action: #selector(restoreRule))
+        let feedback = NSStackView(views: [ruleNotice, cancelRemoval, confirmRemoval, undoRemoval])
+        feedback.orientation = .horizontal
+        feedback.alignment = .centerY
+        feedback.spacing = 8
+        root.addArrangedSubview(feedback)
+        feedback.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
+        feedback.heightAnchor.constraint(equalToConstant: 30).isActive = true
+
+        let footer = wrappingLabel("智能模式保留手动调整，严格模式持续执行上限。两种模式都不会自动调高音量。")
         footer.textColor = .secondaryLabelColor
         footer.font = .systemFont(ofSize: 11)
         root.addArrangedSubview(footer)
@@ -723,37 +766,47 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
         }
         statusIconView.contentTintColor = tint
         let current = status.currentVolume.map(percent) ?? "--"
-        statusDetailLabel.stringValue = "\(status.deviceName) · 当前 \(current)"
-        if status.isManualOverrideActive {
-            statusRuleLabel.stringValue = "下次场景切换保护到 \(percent(status.effectiveLimit.value)) · \(status.effectiveLimit.sourceName)"
-        } else {
-            statusRuleLabel.stringValue = "保护值 \(percent(status.effectiveLimit.value)) · \(status.effectiveLimit.sourceName)"
-        }
+        statusDetailLabel.setAbbreviatedText("当前音量 \(current) · \(status.deviceName)")
+        statusRuleLabel.setAbbreviatedText(status.ruleSummary)
     }
 
     private func refreshRunningApplications() {
-        let existingBundleIDs = Set(settingsStore.settings.appRules.map { $0.bundleIdentifier })
-        runningApplications = NSWorkspace.shared.runningApplications
-            .filter {
-                $0.activationPolicy == .regular &&
-                $0.bundleIdentifier != Bundle.main.bundleIdentifier &&
-                $0.bundleIdentifier != nil &&
-                !existingBundleIDs.contains($0.bundleIdentifier ?? "")
-            }
-            .sorted { ($0.localizedName ?? "") < ($1.localizedName ?? "") }
+        let selection = runningAppsPopup.indexOfSelectedItem
+        let selectedID = runningApplications.indices.contains(selection) ? runningApplications[selection].bundleID : nil
+        var seen = Set<String>()
+        runningApplications = runningApps()
+            .filter { !$0.bundleID.isEmpty && seen.insert($0.bundleID).inserted }
+            .sorted { ($0.name, $0.bundleID) < ($1.name, $1.bundleID) }
         runningAppsPopup.removeAllItems()
         if runningApplications.isEmpty {
-            runningAppsPopup.addItem(withTitle: "没有可添加的运行中 App")
+            runningAppsPopup.addItem(withTitle: "没有运行中的 App")
             runningAppsPopup.isEnabled = false
             addRunningAppButton.isEnabled = false
         } else {
-            runningAppsPopup.addItems(withTitles: runningApplications.map { $0.localizedName ?? "未知 App" })
+            for app in runningApplications {
+                let title = "\(app.name) · \(app.bundleID)"
+                let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                item.toolTip = title
+                runningAppsPopup.menu?.addItem(item)
+            }
+            runningAppsPopup.selectItem(at: runningApplications.firstIndex { $0.bundleID == selectedID } ?? 0)
             runningAppsPopup.isEnabled = true
             addRunningAppButton.isEnabled = true
         }
+        runningAppSelected()
+    }
+
+    @objc private func runningAppSelected() {
+        runningAppsPopup.toolTip = runningAppsPopup.selectedItem?.toolTip
+        let index = runningAppsPopup.indexOfSelectedItem
+        let exists = runningApplications.indices.contains(index) && settingsStore.settings.appRules.contains {
+            $0.bundleIdentifier == runningApplications[index].bundleID
+        }
+        addRunningAppButton.title = exists ? "定位" : "添加"
     }
 
     private func rebuildRuleRows(_ rules: [AppVolumeRule]) {
+        resetRuleNotice()
         // Clear the live collection one item at a time. Mutating it from a
         // for-in loop can leave every second row visually stale even though
         // the rule has already been removed from persistent settings.
@@ -777,7 +830,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
                 self?.updateRule(id: id, isEnabled: enabled)
             }
             row.onRemove = { [weak self] id in
-                self?.removeRule(id: id)
+                self?.requestRemoval(id: id)
             }
             rulesStack.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: rulesStack.widthAnchor).isActive = true
@@ -894,6 +947,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
         runningAppsPopup = nil
         addRunningAppButton = nil
         rulesStack = nil
+        ruleNotice = nil
+        confirmRemoval = nil
+        cancelRemoval = nil
+        undoRemoval = nil
+        pendingRemoval = nil
         runningApplications.removeAll(keepingCapacity: false)
     }
 
@@ -931,10 +989,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
 
     @objc private func addRunningAppRule() {
         let index = runningAppsPopup.indexOfSelectedItem
-        guard runningApplications.indices.contains(index),
-              let bundleID = runningApplications[index].bundleIdentifier else { return }
+        guard runningApplications.indices.contains(index) else { return }
         let app = runningApplications[index]
-        addRule(bundleIdentifier: bundleID, appName: app.localizedName ?? bundleID)
+        addRule(bundleIdentifier: app.bundleID, appName: app.name)
     }
 
     @objc private func chooseInstalledApp() {
@@ -967,19 +1024,32 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
         }
     }
 
-    private func addRule(bundleIdentifier: String, appName: String) {
-        guard !settingsStore.settings.appRules.contains(where: { $0.bundleIdentifier == bundleIdentifier }) else {
-            NSSound.beep()
+    func addRule(bundleIdentifier: String, appName: String) {
+        let bundleID = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !bundleID.isEmpty else { return }
+        if let existing = settingsStore.settings.appRules.first(where: { $0.bundleIdentifier == bundleID }) {
+            locate(existing, message: "规则已存在，已定位")
             return
         }
-        performSettingsUpdate {
-            $0.appRules.append(AppVolumeRule(
-                bundleIdentifier: bundleIdentifier,
-                appName: appName,
-                maximumVolume: $0.defaultMaximumVolume
-            ))
-        }
+        let rule = AppVolumeRule(
+            bundleIdentifier: bundleID,
+            appName: appName,
+            maximumVolume: settingsStore.settings.defaultMaximumVolume
+        )
+        if lastRemoval?.rule.bundleIdentifier == bundleID { lastRemoval = nil }
+        performSettingsUpdate { $0.appRules.append(rule) }
         refreshAll()
+        locate(rule, message: "已添加")
+    }
+
+    private func locate(_ rule: AppVolumeRule, message: String) {
+        resetRuleNotice()
+        ruleNotice.setAbbreviatedText("\(message) · \(rule.appName) · \(rule.bundleIdentifier)")
+        window?.layoutIfNeeded()
+        for case let row as RuleRowView in rulesStack.arrangedSubviews {
+            row.isLocated = row.ruleID == rule.id
+            if row.isLocated { row.scrollToVisible(row.bounds) }
+        }
     }
 
     private func updateRule(id: UUID, maximumVolume: Double) {
@@ -996,9 +1066,58 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
         }
     }
 
-    private func removeRule(id: UUID) {
-        performSettingsUpdate { $0.appRules.removeAll { $0.id == id } }
+    private func resetRuleNotice() {
+        pendingRemoval = nil
+        confirmRemoval.isHidden = true
+        cancelRemoval.isHidden = true
+        undoRemoval.isHidden = lastRemoval == nil
+        if let removed = lastRemoval {
+            let description = "恢复 \(removed.rule.appName)（\(removed.rule.bundleIdentifier)）"
+            undoRemoval.toolTip = description
+            undoRemoval.setAccessibilityLabel(description)
+        }
+        let initial = percent(settingsStore.settings.defaultMaximumVolume)
+        ruleNotice.setAbbreviatedText("新规则从当前默认保护值 \(initial) 开始，之后可独立调整。")
+    }
+
+    private func requestRemoval(id: UUID) {
+        guard let rule = settingsStore.settings.appRules.first(where: { $0.id == id }) else { return }
+        locate(rule, message: "移除此规则？")
+        pendingRemoval = id
+        confirmRemoval.isHidden = false
+        cancelRemoval.isHidden = false
+        undoRemoval.isHidden = true
+    }
+
+    @objc private func cancelPendingRemoval() {
+        resetRuleNotice()
+        for case let row as RuleRowView in rulesStack.arrangedSubviews { row.isLocated = false }
+    }
+
+    @objc private func commitRemoval() {
+        guard let id = pendingRemoval,
+              let index = settingsStore.settings.appRules.firstIndex(where: { $0.id == id }) else { return }
+        let rule = settingsStore.settings.appRules[index]
+        lastRemoval = (rule, index)
+        performSettingsUpdate { $0.appRules.remove(at: index) }
         refreshAll()
+        ruleNotice.setAbbreviatedText("已移除 · \(rule.appName) · \(rule.bundleIdentifier)")
+    }
+
+    @objc private func restoreRule() {
+        guard let removed = lastRemoval else { return }
+        lastRemoval = nil
+        if let existing = settingsStore.settings.appRules.first(where: {
+            $0.bundleIdentifier == removed.rule.bundleIdentifier
+        }) {
+            locate(existing, message: "规则已存在，已保留当前设置")
+            return
+        }
+        performSettingsUpdate { settings in
+            settings.appRules.insert(removed.rule, at: min(removed.index, settings.appRules.count))
+        }
+        refreshAll()
+        locate(removed.rule, message: "已恢复")
     }
 
     private func updateDeviceRule(
@@ -1092,7 +1211,19 @@ private final class RuleRowView: NSView {
     var onEnabledChanged: ((UUID, Bool) -> Void)?
     var onRemove: ((UUID) -> Void)?
 
-    private let ruleID: UUID
+    let ruleID: UUID
+    var isLocated = false {
+        didSet { needsDisplay = true }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        if isLocated {
+            NSColor.controlAccentColor.setFill()
+            NSRect(x: 0, y: 8, width: 3, height: bounds.height - 16).fill()
+        }
+    }
+
     private let slider: NSSlider
     private let valueLabel: NSTextField
     private let enabledSwitch: NSSwitch
@@ -1107,24 +1238,25 @@ private final class RuleRowView: NSView {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
 
-        let appName = NSTextField(labelWithString: rule.appName)
+        let appName = NSTextField(labelWithString: "")
         appName.font = .systemFont(ofSize: 13, weight: .medium)
-        appName.lineBreakMode = .byTruncatingTail
-        let bundleID = NSTextField(labelWithString: rule.bundleIdentifier)
+        appName.setAbbreviatedText(rule.appName)
+        let bundleID = NSTextField(labelWithString: "")
         bundleID.font = .systemFont(ofSize: 10)
         bundleID.textColor = .secondaryLabelColor
-        bundleID.lineBreakMode = .byTruncatingMiddle
+        bundleID.setAbbreviatedText(rule.bundleIdentifier)
         let appStack = NSStackView(views: [appName, bundleID])
         appStack.orientation = .vertical
         appStack.alignment = .leading
         appStack.spacing = 2
         appStack.translatesAutoresizingMaskIntoConstraints = false
 
+        let identity = "\(rule.appName)（\(rule.bundleIdentifier)）"
         slider.isContinuous = true
         slider.target = self
         slider.action = #selector(sliderChanged)
         slider.translatesAutoresizingMaskIntoConstraints = false
-        slider.setAccessibilityLabel("\(rule.appName) 保护音量")
+        slider.setAccessibilityLabel("\(identity) 保护音量")
         valueLabel.alignment = .right
         valueLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         valueLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -1134,7 +1266,7 @@ private final class RuleRowView: NSView {
         enabledSwitch.target = self
         enabledSwitch.action = #selector(enabledChanged)
         enabledSwitch.translatesAutoresizingMaskIntoConstraints = false
-        enabledSwitch.setAccessibilityLabel("启用 \(rule.appName) 规则")
+        enabledSwitch.setAccessibilityLabel("启用 \(identity) 规则")
 
         removeButton.target = self
         removeButton.action = #selector(removeTapped)
@@ -1142,7 +1274,8 @@ private final class RuleRowView: NSView {
         removeButton.bezelStyle = .rounded
         removeButton.controlSize = .small
         removeButton.isEnabled = true
-        removeButton.setAccessibilityLabel("移除 \(rule.appName) 规则")
+        removeButton.setAccessibilityLabel("移除 \(identity) 规则")
+        removeButton.toolTip = "移除 \(identity) 的场景规则"
         if #available(macOS 11.0, *) {
             removeButton.hasDestructiveAction = true
         }
@@ -1206,6 +1339,6 @@ private final class RuleRowView: NSView {
     private func updateEnabledAppearance() {
         let enabled = enabledSwitch.state == .on
         slider.isEnabled = enabled
-        valueLabel.textColor = enabled ? .labelColor : .tertiaryLabelColor
+        valueLabel.textColor = enabled ? .labelColor : .secondaryLabelColor
     }
 }

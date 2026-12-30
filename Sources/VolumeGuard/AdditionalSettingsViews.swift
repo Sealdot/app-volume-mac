@@ -1,6 +1,15 @@
 import AppKit
 import VolumeGuardCore
 
+extension NSTextField {
+    func setAbbreviatedText(_ text: String) {
+        lineBreakMode = .byTruncatingMiddle
+        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        stringValue = text
+        toolTip = text
+    }
+}
+
 final class DevicesSettingsView: NSView {
     private let onDeviceRuleChanged: (AudioDeviceSnapshot, Bool, Double) -> Void
     private let onHeadphoneActionChanged: (HeadphoneExitAction) -> Void
@@ -49,26 +58,25 @@ final class DevicesSettingsView: NSView {
         self.snapshot = snapshot
         self.settings = settings
 
-        deviceNameLabel.stringValue = snapshot.deviceName
-        deviceDetailLabel.stringValue = "\(snapshot.category.displayName) · \(snapshot.deviceIdentifier)"
+        deviceNameLabel.setAbbreviatedText(snapshot.deviceName)
+        deviceDetailLabel.setAbbreviatedText("\(snapshot.category.displayName) · \(snapshot.deviceIdentifier)")
         let symbolName: String
         if snapshot.canSetVolume && snapshot.canSetMute {
             compatibilityLabel.stringValue = "完整支持：可调系统音量与静音"
-            compatibilityLabel.textColor = .systemGreen
+            deviceIcon.contentTintColor = .systemGreen
             symbolName = "checkmark.circle.fill"
         } else if snapshot.canSetVolume {
             compatibilityLabel.stringValue = "部分支持：可调音量，静音不可用时自动回退"
-            compatibilityLabel.textColor = .systemOrange
+            deviceIcon.contentTintColor = .systemOrange
             symbolName = "exclamationmark.circle.fill"
         } else {
             compatibilityLabel.stringValue = "不支持：该设备没有可写的系统音量"
-            compatibilityLabel.textColor = .systemOrange
+            deviceIcon.contentTintColor = .systemOrange
             symbolName = "exclamationmark.triangle.fill"
         }
         if #available(macOS 11.0, *) {
             deviceIcon.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "设备兼容性")
         }
-        deviceIcon.contentTintColor = compatibilityLabel.textColor
 
         let rule = settings.deviceRules.last(where: {
             $0.deviceIdentifier == snapshot.deviceIdentifier
@@ -94,14 +102,14 @@ final class DevicesSettingsView: NSView {
         let root = NSStackView()
         root.orientation = .vertical
         root.alignment = .leading
-        root.spacing = 7
+        root.spacing = 8
         root.translatesAutoresizingMaskIntoConstraints = false
         addSubview(root)
         NSLayoutConstraint.activate([
             root.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 24),
             root.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -24),
-            root.topAnchor.constraint(equalTo: topAnchor, constant: 12),
-            root.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -12)
+            root.topAnchor.constraint(equalTo: topAnchor, constant: 14),
+            root.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -14)
         ])
 
         root.addArrangedSubview(sectionTitle("当前输出与兼容性"))
@@ -116,8 +124,7 @@ final class DevicesSettingsView: NSView {
         deviceIcon.heightAnchor.constraint(equalToConstant: 32).isActive = true
         deviceNameLabel.font = .systemFont(ofSize: 15, weight: .semibold)
         deviceDetailLabel.font = .systemFont(ofSize: 10)
-        deviceDetailLabel.textColor = .tertiaryLabelColor
-        deviceDetailLabel.lineBreakMode = .byTruncatingMiddle
+        deviceDetailLabel.textColor = .secondaryLabelColor
         compatibilityLabel.font = .systemFont(ofSize: 11, weight: .medium)
         let deviceText = NSStackView(views: [deviceNameLabel, compatibilityLabel, deviceDetailLabel])
         deviceText.orientation = .vertical
@@ -132,6 +139,7 @@ final class DevicesSettingsView: NSView {
 
         root.addArrangedSubview(sectionTitle("当前设备规则"))
         configureSwitch(deviceRuleSwitch, action: #selector(deviceRuleToggled))
+        deviceRuleSwitch.setAccessibilityLabel("为当前设备使用独立保护值")
         configureSlider(deviceRuleSlider, action: #selector(deviceRuleSliderChanged), label: "当前设备保护值")
         configureValueLabel(deviceRuleValue)
         let deviceRuleBox = groupBox()
@@ -165,7 +173,7 @@ final class DevicesSettingsView: NSView {
         pin(headphoneContent, in: headphoneBox, horizontal: 12, vertical: 6)
         root.addArrangedSubview(headphoneBox)
         headphoneBox.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
-        headphoneBox.heightAnchor.constraint(equalToConstant: 94).isActive = true
+        headphoneBox.heightAnchor.constraint(equalToConstant: 88).isActive = true
 
         root.addArrangedSubview(sectionTitle("设备类型预设"))
         typePopup.addItems(withTitles: AudioDeviceCategory.allCases.map { $0.displayName })
@@ -173,6 +181,7 @@ final class DevicesSettingsView: NSView {
         typePopup.action = #selector(typeSelectionChanged)
         typePopup.setAccessibilityLabel("设备类型")
         configureSwitch(typePresetSwitch, action: #selector(typePresetToggled))
+        typePresetSwitch.setAccessibilityLabel("启用此类型预设")
         configureSlider(typePresetSlider, action: #selector(typePresetSliderChanged), label: "设备类型保护值")
         configureValueLabel(typePresetValue)
         let typeBox = groupBox()
@@ -180,10 +189,10 @@ final class DevicesSettingsView: NSView {
         pin(typeContent, in: typeBox, horizontal: 12, vertical: 6)
         root.addArrangedSubview(typeBox)
         typeBox.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
-        typeBox.heightAnchor.constraint(equalToConstant: 94).isActive = true
+        typeBox.heightAnchor.constraint(equalToConstant: 88).isActive = true
 
         let footer = NSTextField(wrappingLabelWithString: "设备类型由 Core Audio 与设备名称在本机推断，可随时调整。所有数值都是系统音量百分比，不代表真实 dB 或声压。")
-        footer.font = .systemFont(ofSize: 10)
+        footer.font = .systemFont(ofSize: 11)
         footer.textColor = .secondaryLabelColor
         root.addArrangedSubview(footer)
         footer.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
@@ -388,7 +397,7 @@ final class DevicesSettingsView: NSView {
 
     private func sectionTitle(_ text: String) -> NSTextField {
         let label = NSTextField(labelWithString: text)
-        label.font = .systemFont(ofSize: 12, weight: .semibold)
+        label.font = .systemFont(ofSize: 13, weight: .semibold)
         return label
     }
 
@@ -477,7 +486,7 @@ final class HistorySettingsView: NSView {
             string: "清除历史",
             attributes: [
                 .font: NSFont.systemFont(ofSize: 11, weight: .medium),
-                .foregroundColor: NSColor.systemTeal
+                .foregroundColor: NSColor.labelColor
             ]
         )
         header.addArrangedSubview(title)
@@ -503,7 +512,7 @@ final class HistorySettingsView: NSView {
         document.addSubview(eventsStack)
 
         let footer = NSTextField(wrappingLabelWithString: "历史仅保存在本机，记录发生时间、场景、输出设备和保护结果；不会记录或上传音频内容。")
-        footer.font = .systemFont(ofSize: 10)
+        footer.font = .systemFont(ofSize: 11)
         footer.textColor = .secondaryLabelColor
         footer.translatesAutoresizingMaskIntoConstraints = false
         addSubview(footer)
@@ -512,7 +521,6 @@ final class HistorySettingsView: NSView {
             header.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 24),
             header.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -24),
             header.topAnchor.constraint(equalTo: topAnchor, constant: 14),
-            header.heightAnchor.constraint(equalToConstant: 28),
             scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 24),
             scroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -24),
             scroll.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 8),
@@ -565,9 +573,11 @@ final class HistorySettingsView: NSView {
         }
         icon.contentTintColor = .systemTeal
         icon.translatesAutoresizingMaskIntoConstraints = false
-        let titleLabel = NSTextField(labelWithString: title)
+        let titleLabel = NSTextField(labelWithString: "")
+        titleLabel.setAbbreviatedText(title)
         titleLabel.font = .systemFont(ofSize: 12, weight: .medium)
-        let detailLabel = NSTextField(labelWithString: detail)
+        let detailLabel = NSTextField(labelWithString: "")
+        detailLabel.setAbbreviatedText(detail)
         detailLabel.font = .systemFont(ofSize: 10)
         detailLabel.textColor = .secondaryLabelColor
         let labels = NSStackView(views: [titleLabel, detailLabel])
@@ -579,7 +589,7 @@ final class HistorySettingsView: NSView {
         formatter.dateFormat = "MM-dd HH:mm"
         let dateLabel = NSTextField(labelWithString: formatter.string(from: event.date))
         dateLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .regular)
-        dateLabel.textColor = .tertiaryLabelColor
+        dateLabel.textColor = .secondaryLabelColor
         dateLabel.translatesAutoresizingMaskIntoConstraints = false
         row.addSubview(icon)
         row.addSubview(labels)

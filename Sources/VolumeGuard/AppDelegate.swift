@@ -20,8 +20,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let defaults: UserDefaults
-        if let suiteName = isolatedTestSuiteName,
-           let isolatedDefaults = UserDefaults(suiteName: suiteName) {
+        if let suiteName = isolatedTestSuiteName {
+            guard let isolatedDefaults = UserDefaults(suiteName: suiteName) else {
+                NSApp.terminate(nil)
+                return
+            }
             defaults = isolatedDefaults
         } else {
             defaults = .standard
@@ -81,7 +84,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         audioController = SystemAudioController()
         launchAtLoginManager = LaunchAtLoginManager()
-        launchAtLoginManager.refreshPathIfEnabled()
+        // An isolated test build must never repoint the installed login item.
+        if !isAutomationLaunch { launchAtLoginManager.refreshPathIfEnabled() }
 
         // The plist on disk is the source of truth if the user removed the login
         // item outside the app.
@@ -116,7 +120,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.showSettings()
+            guard let self = self, !self.isAutomationLaunch else { return }
+            self.showSettings()
         }
 
         protectionController.onStatusChange = { [weak self] status in

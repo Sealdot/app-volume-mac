@@ -1,6 +1,21 @@
 import AppKit
 import VolumeGuardCore
 
+extension GuardRuntimeStatus {
+    var ruleSummary: String {
+        let value = "\(Int((effectiveLimit.value * 100).rounded()))%"
+        let source = effectiveLimit.sourceName
+        switch state {
+        case .protecting where isManualOverrideActive:
+            return "已保留手调 · 当前场景设置 \(value) · \(source)"
+        case .protecting:
+            return "保护值 \(value) · \(source)"
+        case .disabled, .paused, .unsupported:
+            return "未执行 · 已设保护值 \(value) · \(source)"
+        }
+    }
+}
+
 final class StatusMenuController: NSObject, NSMenuDelegate {
     private let statusItem: NSStatusItem
     private let menu = NSMenu()
@@ -143,10 +158,11 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
         let source = NSMenuItem(
-            title: "生效规则：\(status.effectiveLimit.sourceName)",
+            title: status.ruleSummary,
             action: nil,
             keyEquivalent: ""
         )
+        source.toolTip = status.ruleSummary
         source.isEnabled = false
         menu.addItem(source)
         menu.addItem(.separator())
@@ -162,7 +178,7 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
         switch status.state {
         case .protecting:
             if status.isManualOverrideActive {
-                return "手动音量 \(current) · 场景切换时保护到 \(limit)"
+                return "手动音量 \(current) · 切换场景时重新匹配规则"
             }
             return "保护中 · 当前 \(current) · 保护值 \(limit)"
         case let .paused(until):
